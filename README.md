@@ -43,6 +43,128 @@ python3 tools/build.py                                       # data.json -> inde
 `tools/extract.py` needs only `tools/lzari.py` (Ross Ridge's LZAri codec from
 *mymc*, public domain) — no third-party packages.
 
+## Reverse-engineering process
+
+The entire decode lives in `tools/extract.py` (pure Python 3, no third-party
+dependencies — the only vendored code is Ross Ridge's LZAri codec). This section
+walks through how the format was recovered from `Spheer.max` alone, so the same
+approach can be applied to other PS2-era game saves.
+
+### Step 1 — Identify the container
+
+The file opens with the ASCII magic `Ps2PowerSave`: this is the PS2 memory-card
+save container (the `.max` files handled by Ross Ridge's *mymc* / PS2 Save
+Tools). Its 92-byte header is little-endian:
+
+```
+0x00  char[12]  magic "Ps2PowerSave"
+0x0C  u32       CRC32 of the payload
+0x10  char[32]  directory name        → "BASLUS-2034000000000"
+0x30  char[32]  icon/sys name         → "RPG MAKER2(0)   Spheer   /Jeremy"
+0x50  u32       clen   — compressed size (runs 4 bytes long; see Step 2)
+0x54  u32       dirlen — number of files in the directory
+0x58  u32       length — uncompressed size
+0x5C  byte[…]   the compressed directory stream (LZAri)
+```
+
+Two clues come for free: `BASLUS-…` is a North American PS2 product code, and the
+icon name gives the game title and author.
+
+### Step 2 — Decompress with LZAri
+
+The payload at `0x5C` carries no recognizable compression magic and its entropy is
+a uniform ~7.5 bits/byte — the signature of an arithmetic coder rather than a
+literal-format codec like gzip or zlib. Searching for `Ps2PowerSave` turns up
+*mymc*, which handles these saves with **LZAri** (Haruhiko Okumura's arithmetic
+coder). `tools/lzari.py` is his reference decoder (public domain; pure Python,
+with an optional C accelerator it will use if present). One call does it:
+
+```python
+stream = lzari.decode(data[0x5C:], header.length)   # → 2,319,592 bytes
+```
+
+Header quirk to know: `clen` (0x50) is 4 bytes *larger* than the actual payload,
+so decode `data[0x5C:]` and use `length` (0x58) as the target size.
+
+### Step 3 — Unpack the file directory
+
+The decompressed stream is a flat directory, repeated `dirlen` times:
+
+```
+u32       length
+char[32]  name (NUL-padded)
+byte[…]   data (length bytes)
+# advance to the next entry with mymc's 16-byte alignment:
+off += 36 + length
+off  = round_up(off + 8, 16) - 8     # round_up(v,16) == (v+15)//16*16
+```
+
+Spheer's directory holds five files: three identical 73,750-byte save-slot icons
+(`idle.ico`, `delete.ico`, `copy.ico`), a 964-byte `icon.sys`, and — the prize —
+a **2 MiB project file** named `BASLUS-2034000000000`. (`icon.sys` parses with
+*mymc*'s `unpack_icon_sys`, re-confirming the title/author.) That 2 MiB file is
+not one save slot; it is the *whole game* — every level, object, event and string.
+
+### Step 4 — Map the project file
+
+The rest is heuristic analysis of the 2 MiB blob. Four techniques, used together,
+recovered every region:
+
+**(a) String anchoring.** Dump runs of printable ASCII and EUC-JP. Human-readable
+strings are breadcrumbs — object names, map names, event names, and a large EUC-JP
+message database. Clusters of strings mark where tables live, and the strings
+themselves give known-good decode targets. (The text is EUC-JP, *not* Shift-JIS —
+whichever decodes to coherent Japanese game terms like くりょく "gravity" and
+握力 "grip strength" wins.)
+
+**(b) Length-prefixed chains.** Most tables are `[u32 length][payload]` sequences.
+Once one valid record is found (anchored by a known string), chain through the
+table: read the length, skip it, repeat. Where padding breaks the chain, a
+whole-file scan for plausible `(length, name)` pairs still recovers the records —
+this is how the 505-entry object catalog and the 566 event scripts were extracted.
+
+**(c) Signature scanning.** Some regions don't chain at all. For those, search for
+a distinctive byte pattern. All 56 terrain records, for example, carry the
+signature `ff ff ff ff 32 00` at a fixed offset from the record start — one regex
+over the whole file finds every record, and the gap between consecutive signatures
+gives each record's bounds.
+
+**(d) Inferring numeric encodings.** With records located, field meanings come from
+value distributions and cross-references:
+- Placement entries store `(catalog_id, x, y, z)`; `z` is quantized in steps of 4
+  over the range 0–240.
+- Terrain blocks pack their position into one u16 — `pos = (z<<10) | (y<<5) | x` —
+  plus a 16-bit color/flag word. The encoding is confirmed by every decoded
+  coordinate landing inside a 32×32 grid with `z` in 0–15.
+- Each terrain record carries an 8×RGB palette; slot 3 is the level's accent color.
+
+### Step 5 — Verify semantically
+
+Every hypothesis was checked against game logic before being accepted; this
+feedback loop is what makes the process reliable:
+
+- The Main Area's 8 placements decode to exactly `Level 1 Ent … Level 8 Ent` —
+  the warp entrances.
+- Level 4 B places two rows of `L4 B Bridge` segments plus its switch.
+- A hidden test level literally named `Pyramid!` decodes to a block list that
+  *renders* as a stepped pyramid.
+- The EUC-JP text decodes to coherent game messages (level-complete notices,
+  control hints).
+
+If a decode produces nonsense, the hypothesis is wrong — iterate until the data
+makes sense *as a game*.
+
+### Putting it together
+
+`tools/extract.py` implements Steps 1–4 and emits `data.json` (all maps, terrain,
+catalog, events and text); `tools/build.py` inlines that JSON into
+`tools/index.template.html` to produce the self-contained `index.html` viewer,
+which re-renders each level from the decoded structures. To redo this for a
+similar save: drop in the new `.max`, run `extract.py`, and inspect `data.json`.
+The region offsets in the table below are specific to this file, but the
+*techniques* — magic → known codec → directory → string/signature anchoring →
+semantic checks — generalize to any PS2-era save.
+
 ## The file format (summary)
 
 `Spheer.max` is a PS2 memory-card save in the **Ps2PowerSave / `.max`**
