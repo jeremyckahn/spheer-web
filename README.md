@@ -236,6 +236,46 @@ places the single `Instructions` object.
 (the 34 named shapes) — located but not rendered; terrain comes from the block
 lists above, not from those meshes.
 
+## Known limitation: slopes render as steps
+
+The viewer draws terrain as voxel blocks, so elevation changes appear as "stair
+steps." In the original game these were smooth **slopes**: the player is a ball
+that rolls on continuous surfaces and cannot traverse steps. The author confirms
+this, and the RPG Maker 2 engine ships a terrain *slope* tool — slope/peak
+parameters, 45° rotation, round-vs-square profiles — documented in the manual
+embedded in the game ISO.
+
+The slopes are **not recoverable from the save**. The editor bakes them into the
+voxel grid when the project is saved, so no parametric slope data is stored. This
+was verified exhaustively:
+
+- The project file contains no slope / ramp / incline / gradient / tilt vocabulary.
+- Every active byte of the 2 MiB project file is accounted for — there is no
+  hidden region that could hold slope parameters.
+- The engine's own block decoder, located in the game ISO's stripped MIPS
+  executable, reads the same voxel format recovered here (a packed position plus
+  a palette index) — there is no slope field.
+
+Reconstructing smooth slopes from the voxels is therefore an inference, and a hard
+one:
+
+1. **The data is ambiguous.** Identical stepped voxels could be a baked smooth
+   slope, deliberate stairs, or a terraced plateau, and nothing in the block
+   records distinguishes the three. (The 5-bit subtype and the high flag bits were
+   both investigated; neither cleanly marks slopes.)
+2. **Smoothing fights the blocky look.** Replacing stepped tops with an
+   interpolated surface works for large continuous slopes — the hidden *Pyramid!*
+   test level renders as a clean pyramid — but the gameplay levels are mostly flat
+   or terraced (most neighbouring cells share a height), so there the effect reads
+   as softened edges rather than ramps, and the interpolated surface leaves visible
+   lips and slivers where it meets flat or wall cells.
+3. **The ground truth is locked away.** Learning exactly how the engine rendered
+   slopes would mean reversing the stripped, symbol-less MIPS renderer in the game
+   ISO — a large effort with no guaranteed payoff.
+
+For now the viewer renders the voxel data faithfully, as blocks. Faithful slope
+reconstruction is deferred as an open problem.
+
 ## Files
 
 ```
